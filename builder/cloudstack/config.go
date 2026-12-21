@@ -9,9 +9,12 @@ package cloudstack
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
+	"strings"
 	"time"
 
+	"github.com/hashicorp/packer-plugin-sdk/bootcommand"
 	"github.com/hashicorp/packer-plugin-sdk/common"
 	"github.com/hashicorp/packer-plugin-sdk/communicator"
 	"github.com/hashicorp/packer-plugin-sdk/multistep/commonsteps"
@@ -25,7 +28,17 @@ import (
 type Config struct {
 	common.PackerConfig    `mapstructure:",squash"`
 	commonsteps.HTTPConfig `mapstructure:",squash"`
+	commonsteps.CDConfig   `mapstructure:",squash"`
 	Comm                   communicator.Config `mapstructure:",squash"`
+	bootcommand.VNCConfig  `mapstructure:",squash"`
+
+	// The IP address instances use to reach Packer's HTTP server, as
+	// `{{ .HTTPIP }}` in `user_data`, `boot_command` and provisioners. Set it
+	// when the instance reaches Packer through NAT or another address. By
+	// default the IPv4 address of `http_interface`, a specific
+	// `http_bind_address`, or the local address used to reach `api_url` is
+	// used.
+	HTTPIP string `mapstructure:"http_ip" required:"false"`
 
 	// The CloudStack API endpoint we will connect to. It can
 	// also be specified via environment variable CLOUDSTACK_API_URL, if set.
@@ -72,6 +85,46 @@ type Config struct {
 	// to finish installing OS before it ejects safely. Requires `eject_iso`
 	// set to `true` and this option is only available when using `source_iso`.
 	EjectISODelay time.Duration `mapstructure:"eject_iso_delay"`
+	// If `true`, wait for the OS installer to power the instance off when it
+	// is done, then detach `source_iso` and start the instance again before
+	// connecting the communicator. CloudStack always boots from an attached
+	// ISO first, so this keeps the installer from starting again on the
+	// next boot. Configure the installer to power off instead of rebooting
+	// (e.g. kickstart `poweroff`, preseed
+	// `d-i debian-installer/exit/poweroff boolean true`, autoinstall
+	// `shutdown: poweroff`). Do not use a service offering with HA enabled,
+	// or CloudStack restarts the instance itself. Only available with
+	// `source_iso`, and cannot be combined with `eject_iso`.
+	EjectISOOnPoweroff bool `mapstructure:"eject_iso_on_poweroff"`
+	// How long to wait for the installer to power the instance off, when
+	// `eject_iso_on_poweroff` is set. Defaults to `2h`.
+	PoweroffTimeout time.Duration `mapstructure:"poweroff_timeout"`
+	// The boot type of the instance: `BIOS` or `UEFI`. Modern Windows
+	// releases (Windows 11, Windows Server 2022 and later) require `UEFI`.
+	// Requires CloudStack 4.14 or later and hosts with UEFI enabled. When
+	// unset, CloudStack's default (BIOS, or the boot type recorded on
+	// `source_template`) is used.
+	BootType string `mapstructure:"boot_type" required:"false"`
+	// The UEFI boot mode: `LEGACY` or `SECURE` (Secure Boot). Only valid
+	// when `boot_type` is `UEFI`. Defaults to `LEGACY` when `boot_type` is
+	// `UEFI`.
+	BootMode string `mapstructure:"boot_mode" required:"false"`
+	// Attach a virtual TPM to the instance, and mark the created template
+	// as requiring one. Windows 11 requires a TPM 2.0. Requires CloudStack
+	// 4.20.1 or later with KVM (swtpm installed on the hosts) or VMware, or
+	// XenServer 8.3 / XCP-ng 8.4. VMware and XenServer also require
+	// `boot_type` to be `UEFI`; on KVM it is recommended.
+	TPM bool `mapstructure:"tpm" required:"false"`
+	// The TPM model (KVM only): `tpm-tis` or `tpm-crb`. When unset,
+	// CloudStack's default is used. Requires `tpm`.
+	TPMModel string `mapstructure:"tpm_model" required:"false"`
+	// The TPM version (KVM only): `2.0` or `1.2`. CloudStack defaults to
+	// `2.0`. `1.2` cannot be used with the `tpm-crb` model. Requires `tpm`.
+	TPMVersion string `mapstructure:"tpm_version" required:"false"`
+	// Extra details passed to deployVirtualMachine as key/value pairs, e.g.
+	// `{ rootDiskController = "sata", nicAdapter = "e1000" }`. Useful for
+	// Windows guests that have no virtio drivers during installation.
+	InstanceDetails map[string]string `mapstructure:"instance_details" required:"false"`
 	// Set to true to expunge the instance when it is
 	// destroyed. Defaults to false.
 	Expunge bool `mapstructure:"expunge" required:"false"`
@@ -163,6 +216,11 @@ type Config struct {
 	TemplateScalable bool `mapstructure:"template_scalable" required:"false"`
 	//
 	TemplateTag string `mapstructure:"template_tag"`
+	// Extra details set on the created template as key/value pairs. When
+	// `boot_type` is `UEFI`, the `UEFI` detail is set to `boot_mode`
+	// automatically (unless given here) so that instances deployed from the
+	// template also boot with UEFI.
+	TemplateDetails map[string]string `mapstructure:"template_details" required:"false"`
 
 	Tags map[string]string `mapstructure:"tags"`
 
@@ -177,6 +235,7 @@ func (c *Config) Prepare(raws ...interface{}) error {
 		InterpolateFilter: &interpolate.RenderFilter{
 			Exclude: []string{
 				"user_data",
+				"boot_command",
 			},
 		},
 	}, raws...)
@@ -234,8 +293,11 @@ func (c *Config) Prepare(raws ...interface{}) error {
 
 	// If we are not given an explicit keypair, ssh_password or ssh_private_key_file,
 	// then create a temporary one, but only if the temporary_keypair_name has not
-	// been provided.
-	if c.Comm.SSHKeyPairName == "" && c.Comm.SSHTemporaryKeyPairName == "" &&
+	// been provided, and only for the SSH communicator (the default): other
+	// communicators never use it, and it would otherwise be injected into the
+	// instance and copied into the template's details.
+	isSSH := c.Comm.Type == "" || c.Comm.Type == "ssh"
+	if isSSH && c.Comm.SSHKeyPairName == "" && c.Comm.SSHTemporaryKeyPairName == "" &&
 		c.Comm.SSHPrivateKeyFile == "" && c.Comm.SSHPassword == "" {
 		c.Comm.SSHTemporaryKeyPairName = fmt.Sprintf("packer_%s", uuid.TimeOrderedUUID())
 	}
@@ -285,8 +347,90 @@ func (c *Config) Prepare(raws ...interface{}) error {
 			errs, errors.New("a hypervisor must be specified when using source_iso"))
 	}
 
+	if c.EjectISOOnPoweroff {
+		if c.SourceISO == "" {
+			errs = packersdk.MultiErrorAppend(
+				errs, errors.New("eject_iso_on_poweroff is only available with source_iso"))
+		}
+		if c.EjectISO {
+			errs = packersdk.MultiErrorAppend(
+				errs, errors.New("only one of eject_iso or eject_iso_on_poweroff can be specified"))
+		}
+		if c.PoweroffTimeout == 0 {
+			c.PoweroffTimeout = 2 * time.Hour
+		}
+	}
+
 	if c.TemplateOS == "" {
 		errs = packersdk.MultiErrorAppend(errs, errors.New("a template_os must be specified"))
+	}
+
+	c.BootType = strings.ToUpper(c.BootType)
+	c.BootMode = strings.ToUpper(c.BootMode)
+	switch c.BootType {
+	case "":
+		if c.BootMode != "" {
+			errs = packersdk.MultiErrorAppend(
+				errs, errors.New("boot_mode requires boot_type to be set"))
+		}
+	case "BIOS":
+		if c.BootMode != "" && c.BootMode != "LEGACY" {
+			errs = packersdk.MultiErrorAppend(
+				errs, errors.New("boot_mode must be LEGACY when boot_type is BIOS"))
+		}
+	case "UEFI":
+		if c.BootMode == "" {
+			c.BootMode = "LEGACY"
+		}
+		if c.BootMode != "LEGACY" && c.BootMode != "SECURE" {
+			errs = packersdk.MultiErrorAppend(
+				errs, fmt.Errorf("boot_mode must be LEGACY or SECURE, got %q", c.BootMode))
+		}
+	default:
+		errs = packersdk.MultiErrorAppend(
+			errs, fmt.Errorf("boot_type must be BIOS or UEFI, got %q", c.BootType))
+	}
+
+	c.TPMModel = strings.ToLower(c.TPMModel)
+	if !c.TPM && (c.TPMModel != "" || c.TPMVersion != "") {
+		errs = packersdk.MultiErrorAppend(
+			errs, errors.New("tpm_model and tpm_version require tpm to be true"))
+	}
+	if c.TPMModel != "" && c.TPMModel != "tpm-tis" && c.TPMModel != "tpm-crb" {
+		errs = packersdk.MultiErrorAppend(
+			errs, fmt.Errorf("tpm_model must be tpm-tis or tpm-crb, got %q", c.TPMModel))
+	}
+	if c.TPMVersion != "" && c.TPMVersion != "2.0" && c.TPMVersion != "1.2" {
+		errs = packersdk.MultiErrorAppend(
+			errs, fmt.Errorf("tpm_version must be 2.0 or 1.2, got %q", c.TPMVersion))
+	}
+	if c.TPMModel == "tpm-crb" && c.TPMVersion == "1.2" {
+		errs = packersdk.MultiErrorAppend(
+			errs, errors.New("tpm_version 1.2 is not supported with the tpm-crb model"))
+	}
+	if c.TPM && c.BootType != "UEFI" {
+		switch strings.ToLower(c.Hypervisor) {
+		case "vmware", "xenserver":
+			errs = packersdk.MultiErrorAppend(
+				errs, fmt.Errorf("tpm on %s requires boot_type to be UEFI", c.Hypervisor))
+		}
+	}
+
+	if es := c.HTTPConfig.Prepare(&c.ctx); len(es) > 0 {
+		errs = packersdk.MultiErrorAppend(errs, es...)
+	}
+
+	if c.HTTPIP != "" && net.ParseIP(c.HTTPIP) == nil {
+		errs = packersdk.MultiErrorAppend(
+			errs, fmt.Errorf("http_ip must be an IP address, got %q", c.HTTPIP))
+	}
+
+	if es := c.CDConfig.Prepare(&c.ctx); len(es) > 0 {
+		errs = packersdk.MultiErrorAppend(errs, es...)
+	}
+
+	if es := c.VNCConfig.Prepare(&c.ctx); len(es) > 0 {
+		errs = packersdk.MultiErrorAppend(errs, es...)
 	}
 
 	if c.UserData != "" && c.UserDataFile != "" {

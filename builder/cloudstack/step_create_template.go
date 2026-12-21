@@ -53,6 +53,10 @@ func (s *stepCreateTemplate) Run(ctx context.Context, state multistep.StateBag) 
 		p.SetTemplatetag(config.TemplateTag)
 	}
 
+	if details := templateDetails(config); len(details) > 0 {
+		p.SetDetails(details)
+	}
+
 	ui.Message("Retrieving the ROOT volume ID...")
 	volumeID, err := getRootVolumeID(client, instanceID, config.Project)
 	if err != nil {
@@ -71,6 +75,13 @@ func (s *stepCreateTemplate) Run(ctx context.Context, state multistep.StateBag) 
 		state.Put("error", err)
 		ui.Error(err.Error())
 		return multistep.ActionHalt
+	}
+
+	// CloudStack copies the build instance's details into the template.
+	// Remove the ones that only applied to that instance.
+	if err := removeBuildOnlyDetails(client, config, template.Id, template.Details); err != nil {
+		ui.Error(fmt.Sprintf("Warning: could not remove build-only details from the template "+
+			"(it is still usable): %s", err))
 	}
 
 	// This is kind of nasty, but it appears to be needed to prevent corrupt templates.
@@ -112,4 +123,97 @@ func getRootVolumeID(client *cloudstack.CloudStackClient, instanceID, projectID 
 	}
 
 	return volumes.Volumes[0].Id, nil
+}
+
+// templateDetails returns the details to set on the new template. When the
+// instance was booted with UEFI, the "UEFI" detail is set to the boot mode,
+// and when it had a TPM the vTPM details are set, so that instances deployed
+// from the template get the same firmware and TPM. Explicit template_details
+// take precedence.
+func templateDetails(config *Config) map[string]string {
+	details := tpmDetails(config)
+	if config.BootType == "UEFI" {
+		details["UEFI"] = config.BootMode
+	}
+	for k, v := range config.TemplateDetails {
+		details[k] = v
+	}
+	return details
+}
+
+// buildOnlyTemplateDetails are instance details that CloudStack copies from
+// the build instance into the template but that only applied to that
+// instance: the temporary SSH key (deleted at the end of the build), the
+// instance's encrypted password and an internal capacity flag.
+var buildOnlyTemplateDetails = []string{
+	"SSH.PublicKey",
+	"SSH.KeyPairNames",
+	"Encrypted.Password",
+	"Message.ReservedCapacityFreed.Flag",
+}
+
+// templateDetailsWithoutBuildOnly returns details minus the build-only ones,
+// keeping any that were set explicitly in template_details, and whether
+// anything was removed.
+func templateDetailsWithoutBuildOnly(details, explicit map[string]string) (map[string]string, bool) {
+	kept := make(map[string]string, len(details))
+	for k, v := range details {
+		kept[k] = v
+	}
+
+	removed := false
+	for _, k := range buildOnlyTemplateDetails {
+		if _, ok := kept[k]; !ok {
+			continue
+		}
+		if _, ok := explicit[k]; ok {
+			continue
+		}
+		delete(kept, k)
+		removed = true
+	}
+	return kept, removed
+}
+
+// removeBuildOnlyDetails strips the build-only details from the template.
+// updateTemplate either wipes all details (cleanupdetails) or sets details,
+// so this wipes them and then writes back the ones to keep.
+func removeBuildOnlyDetails(client *cloudstack.CloudStackClient, config *Config, templateID string, details map[string]string) error {
+	if details == nil {
+		// Not in the createTemplate response: look them up.
+		p := client.Template.NewListTemplatesParams("self")
+		p.SetId(templateID)
+		if config.Project != "" {
+			p.SetProjectid(config.Project)
+		}
+		l, err := client.Template.ListTemplates(p)
+		if err != nil {
+			return err
+		}
+		if l.Count == 0 {
+			return fmt.Errorf("template %s not found", templateID)
+		}
+		details = l.Templates[0].Details
+	}
+
+	kept, removed := templateDetailsWithoutBuildOnly(details, config.TemplateDetails)
+	if !removed {
+		return nil
+	}
+
+	cleanup := client.Template.NewUpdateTemplateParams(templateID)
+	cleanup.SetCleanupdetails(true)
+	if _, err := client.Template.UpdateTemplate(cleanup); err != nil {
+		return err
+	}
+
+	if len(kept) == 0 {
+		return nil
+	}
+	restore := client.Template.NewUpdateTemplateParams(templateID)
+	restore.SetDetails(kept)
+	if _, err := client.Template.UpdateTemplate(restore); err != nil {
+		return fmt.Errorf("details were cleared but could not be restored (%v): %s", kept, err)
+	}
+	return nil
 }
