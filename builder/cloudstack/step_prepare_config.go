@@ -6,7 +6,7 @@ package cloudstack
 import (
 	"context"
 	"fmt"
-	"io/ioutil"
+	"os"
 	"regexp"
 
 	"github.com/apache/cloudstack-go/v2/cloudstack"
@@ -35,7 +35,7 @@ func (s *stepPrepareConfig) Run(ctx context.Context, state multistep.StateBag) m
 	}
 
 	if config.UserDataFile != "" {
-		userdata, err := ioutil.ReadFile(config.UserDataFile)
+		userdata, err := os.ReadFile(config.UserDataFile)
 		if err != nil {
 			errs = packersdk.MultiErrorAppend(errs, fmt.Errorf("problem reading user data file: %s", err))
 		}

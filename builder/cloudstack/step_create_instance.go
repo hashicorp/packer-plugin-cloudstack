@@ -69,6 +69,28 @@ func (s *stepCreateInstance) Run(ctx context.Context, state multistep.StateBag) 
 		p.SetRootdisksize(config.DiskSize)
 	}
 
+	// With a CD to attach, deploy the instance stopped so the CD is in place
+	// before the first boot; stepAttachCD starts it.
+	if _, ok := state.GetOk("cd_iso_id"); ok {
+		p.SetStartvm(false)
+	}
+
+	// Configure the firmware. Modern Windows releases require UEFI.
+	if config.BootType != "" {
+		ui.Message(fmt.Sprintf("Boot type: %s (mode: %s)", config.BootType, config.BootMode))
+		p.SetBoottype(config.BootType)
+		if config.BootMode != "" {
+			p.SetBootmode(config.BootMode)
+		}
+	}
+
+	if config.TPM {
+		ui.Message("Attaching a virtual TPM")
+	}
+	if details := instanceDetails(config); len(details) > 0 {
+		p.SetDetails(details)
+	}
+
 	// Retrieve the zone object.
 	zone, _, err := client.Zone.GetZoneByID(config.Zone)
 	if err != nil {
@@ -89,15 +111,8 @@ func (s *stepCreateInstance) Run(ctx context.Context, state multistep.StateBag) 
 	}
 
 	if config.UserData != "" {
-		httpPort := state.Get("http_port").(int)
-		httpIP, err := hostIP()
-		if err != nil {
-			err := fmt.Errorf("Failed to determine host IP: %s", err)
-			state.Put("error", err)
-			ui.Error(err.Error())
-			return multistep.ActionHalt
-		}
-		state.Put("http_ip", httpIP)
+		httpPort, _ := state.Get("http_port").(int)
+		httpIP, _ := state.Get("http_ip").(string)
 
 		s.Ctx.Data = &userDataTemplateData{
 			httpIP,
@@ -223,6 +238,39 @@ func (s *stepCreateInstance) Cleanup(state multistep.StateBag) {
 	}
 
 	ui.Message("Instance has been deleted!")
+}
+
+// CloudStack instance/template detail keys for the virtual TPM (4.20.1+).
+const (
+	detailTPMEnabled = "virtual.tpm.enabled"
+	detailTPMModel   = "virtual.tpm.model"
+	detailTPMVersion = "virtual.tpm.version"
+)
+
+// tpmDetails returns the vTPM details for the configured TPM, if any.
+func tpmDetails(config *Config) map[string]string {
+	details := map[string]string{}
+	if !config.TPM {
+		return details
+	}
+	details[detailTPMEnabled] = "true"
+	if config.TPMModel != "" {
+		details[detailTPMModel] = config.TPMModel
+	}
+	if config.TPMVersion != "" {
+		details[detailTPMVersion] = config.TPMVersion
+	}
+	return details
+}
+
+// instanceDetails returns the details to deploy the instance with: the vTPM
+// details, overridden by any explicit instance_details.
+func instanceDetails(config *Config) map[string]string {
+	details := tpmDetails(config)
+	for k, v := range config.InstanceDetails {
+		details[k] = v
+	}
+	return details
 }
 
 // generateUserData returns the user data as a base64 encoded string.

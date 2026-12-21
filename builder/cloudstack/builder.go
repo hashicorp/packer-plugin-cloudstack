@@ -64,6 +64,13 @@ func (b *Builder) Run(ctx context.Context, ui packersdk.Ui, hook packersdk.Hook)
 	steps := []multistep.Step{
 		&stepPrepareConfig{},
 		commonsteps.HTTPServerFromHTTPConfig(&b.config.HTTPConfig),
+		&stepHTTPIP{},
+		&commonsteps.StepCreateCD{
+			Files:   b.config.CDConfig.CDFiles,
+			Content: b.config.CDConfig.CDContent,
+			Label:   b.config.CDConfig.CDLabel,
+		},
+		&stepUploadCD{},
 		&stepKeypair{
 			Debug:        b.config.PackerDebug,
 			Comm:         &b.config.Comm,
@@ -74,8 +81,13 @@ func (b *Builder) Run(ctx context.Context, ui packersdk.Ui, hook packersdk.Hook)
 			Ctx:   b.config.ctx,
 			Debug: b.config.PackerDebug,
 		},
+		&stepAttachCD{},
+		&stepTypeBootCommand{
+			Ctx: b.config.ctx,
+		},
 		&stepSetupNetworking{},
 		&stepDetachIso{},
+		&stepWaitForPoweroff{},
 		&communicator.StepConnect{
 			Config:    &b.config.Comm,
 			Host:      communicator.CommHost(b.config.Comm.Host(), "ipaddress"),

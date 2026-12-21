@@ -45,10 +45,13 @@ func (s *stepDetachIso) Run(ctx context.Context, state multistep.StateBag) multi
 
 	ui.Message("Detaching iso from virtual machine...")
 
-	// Get a new DetachIsoParams and detaches Iso file from given virtualMachine instance
-	detachIsoParams := client.ISO.NewDetachIsoParams(instanceID)
-	response, err := client.ISO.DetachIso(detachIsoParams)
-	if err != nil || response == nil {
+	// When the CD from cd_files is attached too, only detach source_iso.
+	isoID := ""
+	if multi, _ := state.Get("multiple_isos").(bool); multi {
+		isoID, _ = state.Get("source").(string)
+	}
+
+	if err := detachIso(client, instanceID, isoID, config.AsyncTimeout); err != nil {
 		err := fmt.Errorf("Error detaching ISO from virtual machine: %s", err)
 		state.Put("error", err)
 		ui.Error(err.Error())
